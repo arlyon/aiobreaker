@@ -3,7 +3,14 @@ Changelog
 
 FORK 2.0.0 (TBD)
 
-* Move breaker state to enum
+* GitHub Issue #3 Resolution: Asynchronous Concurrency Safety & Dual-Lock Architecture.
+* Replaced blocking synchronization with an asynchronous, non-blocking two-phase locking model (``asyncio.Lock``).
+* Dual-Lock Model: Seamlessly integrated ``asyncio.Lock`` for asynchronous coroutines and ``threading.RLock`` for synchronous threads.
+* Lazy Event-Loop Affinity: Implemented ``_get_async_lock()`` to lazily bind locks to the current event loop, preventing ``RuntimeError`` across multiple loops.
+* Single In-Flight Half-Open Trial Guard: Guarded downstream services by allowing exactly one trial request in ``HALF_OPEN`` state, while rejecting concurrent requests fail-fast with ``CircuitBreakerError``.
+* Added Context Manager support: Asynchronous (``async with breaker:``) and Synchronous (``with breaker:``) protocols with atomic entry/exit handlers.
+* High-concurrency stress test suite with 50+ concurrent coroutines via ``asyncio.gather`` (``test_acceptance_concurrency.py``).
+* Move breaker state to enum.
 
 FORK 1.1.0 (Jan 14, 2019)
 

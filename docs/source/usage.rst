@@ -35,6 +35,78 @@ validation logic isn't performed twice. To disable this, set
 the ``ignore_on_call`` parameter to ``False`` on the decorator
 :func:`~aiobreaker.circuitbreaker.CircuitBreaker.__call__`.
 
+
+Using Context Managers
+======================
+
+``aiobreaker`` fully supports Python's Context Manager protocol in both
+synchronous and asynchronous flavors:
+
+Asynchronous Context Manager (``async with``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When protecting asynchronous blocks or coroutines, you can use ``async with breaker:``:
+
+.. code:: python
+
+    from aiobreaker import CircuitBreaker, CircuitBreakerError
+
+    breaker = CircuitBreaker(fail_max=3)
+
+    try:
+        async with breaker:
+            # Dangerous asynchronous I/O operation
+            response = await http_client.get("https://api.example.com/data")
+    except CircuitBreakerError:
+        # Circuit is OPEN or trial call is in progress; fail-fast immediately
+        logger.warning("Downstream service is currently unavailable.")
+
+Key guarantees of ``async with breaker:``:
+- **Fast-fail gatekeeping:** If the circuit is ``OPEN``, entering the context immediately raises :class:`~aiobreaker.state.CircuitBreakerError` without executing the enclosed block.
+- **Atomic state updates:** System exceptions automatically increment the failure counter and trip the breaker if ``fail_max`` is reached under the protection of ``asyncio.Lock``.
+- **Exception propagation:** System errors update breaker state and are re-raised for upstream handling.
+
+
+Synchronous Context Manager (``with``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For thread-based synchronous code blocks, use standard ``with breaker:``:
+
+.. code:: python
+
+    from aiobreaker import CircuitBreaker, CircuitBreakerError
+
+    breaker = CircuitBreaker(fail_max=3)
+
+    try:
+        with breaker:
+            response = requests.get("https://api.example.com/data")
+    except CircuitBreakerError:
+        logger.warning("Downstream service is unavailable.")
+
+
+Concurrency Safety and Dual-Lock Architecture
+=============================================
+
+Under high concurrency, multiple coroutines or threads can attempt state
+transitions simultaneously. ``aiobreaker`` addresses race conditions (such as GitHub Issue #3)
+through an advanced synchronization architecture:
+
+1. **Two-Phase Fine-Grained Locking:**
+   - **Entry Critical Section:** Acquires ``asyncio.Lock`` briefly to inspect circuit state, evaluate timeout duration, and dispatch listener ``before_call`` events.
+   - **Non-blocking Execution:** The actual coroutine (``await func(...)``) runs **outside** the lock, allowing full asynchronous concurrency without blocking the event loop.
+   - **Exit Critical Section:** Re-acquires ``asyncio.Lock`` to record success/failure and perform atomic state transitions (``CLOSED -> OPEN``).
+
+2. **Single In-Flight Half-Open Trial Guard:**
+   - When the circuit is ``OPEN`` and ``timeout_duration`` elapses, only the **first** coroutine is granted permission to perform a trial call in ``HALF_OPEN`` state.
+   - Concurrent coroutines arriving during the trial call fail-fast immediately with :class:`~aiobreaker.state.CircuitBreakerError`, protecting downstream services from being overwhelmed by thundering herd requests.
+
+3. **Dual-Lock Model:**
+   - Asynchronous operations (``call_async``, ``async with``) use ``asyncio.Lock``.
+   - Synchronous operations (``call``, ``with``) use ``threading.RLock``.
+   - ``CircuitBreaker._get_async_lock()`` employs lazy event-loop binding to ensure compatibility across different event loops and avoid initialization errors.
+
+
 Manually Setting Or Resetting The Circuit
 =========================================
 
