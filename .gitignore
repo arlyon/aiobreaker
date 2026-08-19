@@ -111,3 +111,11 @@ venv.bak/
 # Pycharm directories
 .idea
 .pytest_cache
+
+# Vibe & AGY pipeline artifacts
+.vibe/
+.codegraph/
+ROADMAP.md
+AGENTS.md
+docs/build/
+

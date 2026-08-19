@@ -1,11 +1,12 @@
 import asyncio
 import inspect
+import threading
 from datetime import timedelta, datetime
 from functools import wraps
 from typing import Optional, Iterable, Callable, Coroutine, Type, List, Union, Tuple
 
 from .listener import CircuitBreakerListener
-from .state import CircuitBreakerState, CircuitBreakerBaseState
+from .state import CircuitBreakerState, CircuitBreakerBaseState, CircuitBreakerError
 from .storage.base import CircuitBreakerStorage
 from .storage.memory import CircuitMemoryStorage
 
@@ -41,6 +42,27 @@ class CircuitBreaker:
         self._excluded_exceptions: List[Union[Callable, Type[Exception]]] = list(exclude or [])
         self._listeners = list(listeners or [])
         self._name = name
+
+        self._sync_lock = threading.RLock()
+        self._async_lock: Optional[asyncio.Lock] = None
+        self._half_open_in_flight: bool = False
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        """
+        Returns an asyncio.Lock tied to the currently running event loop.
+        Lazily initialized to ensure safety across different event loops.
+        """
+        with self._sync_lock:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+
+            if self._async_lock is None:
+                self._async_lock = asyncio.Lock()
+            elif loop is not None and getattr(self._async_lock, "_loop", None) not in (None, loop):
+                self._async_lock = asyncio.Lock()
+            return self._async_lock
 
     @property
     def fail_counter(self):
@@ -80,8 +102,10 @@ class CircuitBreaker:
     @property
     def opens_at(self) -> Optional[datetime]:
         """Gets the remaining timeout for a breaker."""
+        if self._state_storage.opened_at is None:
+            return None
         open_at = self._state_storage.opened_at + self.timeout_duration
-        if open_at < datetime.now():
+        if open_at < datetime.utcnow():
             return None
         else:
             return open_at
@@ -92,13 +116,16 @@ class CircuitBreaker:
         Returns a timedelta representing the difference between the current
         time and when the breaker closes again, or None if it has elapsed.
         """
-        opens_in = self.opens_at - datetime.now()
+        if self.opens_at is None:
+            return None
+        opens_in = self.opens_at - datetime.utcnow()
         if opens_in < timedelta(0):
             return None
         return opens_in
 
     async def sleep_until_open(self):
-        await asyncio.sleep(self.time_until_open.total_seconds())
+        if self.time_until_open is not None:
+            await asyncio.sleep(self.time_until_open.total_seconds())
 
     def _create_new_state(self, new_state: CircuitBreakerState, prev_state=None,
                           notify=False) -> 'CircuitBreakerBaseState':
@@ -220,11 +247,88 @@ class CircuitBreaker:
 
         return await self.state.call_async(func, *args, **kwargs)
 
+    def __enter__(self):
+        """
+        Synchronous context manager entry.
+        Guarded by self._sync_lock. Checks circuit state, checks timeout,
+        notifies listeners, and raises CircuitBreakerError if the circuit is open.
+        """
+        with self._sync_lock:
+            if self.current_state == CircuitBreakerState.OPEN:
+                self.state.before_call(None)
+                self.half_open()
+            self.state.before_call(None)
+            for listener in self.listeners:
+                listener.before_call(self, None)
+            return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """
+        Synchronous context manager exit.
+        Guarded by self._sync_lock. Updates counters and circuit state
+        based on whether an exception occurred.
+        """
+        with self._sync_lock:
+            try:
+                if exc_val is None:
+                    self.state._handle_success()
+                else:
+                    if self.is_system_error(exc_val):
+                        self._inc_counter()
+                        for listener in self.listeners:
+                            listener.failure(self, exc_val)
+                        self.state.on_failure(exc_val)
+                    else:
+                        self.state._handle_success()
+            finally:
+                if self.current_state == CircuitBreakerState.HALF_OPEN and self._half_open_in_flight:
+                    self._half_open_in_flight = False
+        return False
+
+    async def __aenter__(self):
+        """
+        Asynchronous context manager entry.
+        Guarded by self._get_async_lock(). Checks circuit state, checks timeout,
+        notifies listeners, and raises CircuitBreakerError if the circuit is open.
+        """
+        async with self._get_async_lock():
+            if self.current_state == CircuitBreakerState.OPEN:
+                self.state.before_call(None)
+                self.half_open()
+            self.state.before_call(None)
+            for listener in self.listeners:
+                listener.before_call(self, None)
+            return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        """
+        Asynchronous context manager exit.
+        Guarded by self._get_async_lock(). Updates counters and circuit state
+        based on whether an exception occurred.
+        """
+        async with self._get_async_lock():
+            try:
+                if exc_val is None:
+                    self.state._handle_success()
+                else:
+                    if self.is_system_error(exc_val):
+                        self._inc_counter()
+                        for listener in self.listeners:
+                            listener.failure(self, exc_val)
+                        self.state.on_failure(exc_val)
+                    else:
+                        self.state._handle_success()
+            finally:
+                if self.current_state == CircuitBreakerState.HALF_OPEN and self._half_open_in_flight:
+                    self._half_open_in_flight = False
+        return False
+
     def open(self):
         """
         Opens the circuit, e.g., the following calls will immediately fail
         until timeout elapses.
         """
+        self._half_open_in_flight = False
         self._state_storage.opened_at = datetime.utcnow()
         self.state = self._state_storage.state = CircuitBreakerState.OPEN
 
@@ -234,12 +338,14 @@ class CircuitBreaker:
         opens the circuit if the call fails (or closes the circuit if the call
         succeeds).
         """
+        self._half_open_in_flight = False
         self.state = self._state_storage.state = CircuitBreakerState.HALF_OPEN
 
     def close(self):
         """
         Closes the circuit, e.g. lets the following calls execute as usual.
         """
+        self._half_open_in_flight = False
         self.state = self._state_storage.state = CircuitBreakerState.CLOSED
 
     def __call__(self, *call_args, ignore_on_call=True):

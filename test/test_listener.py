@@ -1,4 +1,4 @@
-from _pytest.python_api import raises
+from pytest import raises
 
 from aiobreaker import CircuitBreaker
 from aiobreaker.listener import CircuitBreakerListener
